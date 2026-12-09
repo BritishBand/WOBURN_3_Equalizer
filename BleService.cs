@@ -22,6 +22,9 @@ public class BleService : IDisposable
     private GattCharacteristic? _eqChar;
     private GattCharacteristic? _volumeChar;
     private bool _connected;
+    // Serializes connect/reconnect so the startup connect, popup refreshes and
+    // write recovery never tear down each other's half-built connection.
+    private readonly SemaphoreSlim _connectLock = new(1, 1);
 
     public bool IsConnected => _connected;
 
@@ -214,18 +217,72 @@ public class BleService : IDisposable
             VolumeChanged?.Invoke(data[0]);
     }
 
-    public async Task<int> ReadVolumeAsync()
+    // Connects if needed, then reads the current EQ/volume from the speaker and
+    // raises EqChanged/VolumeChanged. Turning the speaker's own knobs doesn't
+    // reliably produce notifications, so the popup calls this on every open.
+    public async Task RefreshAsync()
     {
-        if (_volumeChar == null) throw new InvalidOperationException("Not connected");
+        // A refresh already in flight will deliver fresh values — don't queue another.
+        if (!await _connectLock.WaitAsync(0))
+            return;
 
-        var result = await _volumeChar.ReadValueAsync();
-        if (result.Status != GattCommunicationStatus.Success)
+        try
         {
-            Log($"Read volume failed: {result.Status}");
-            throw new Exception("Failed to read volume");
+            if (!_connected)
+                await ConnectAsync();
+
+            try
+            {
+                await ReadStateAsync();
+            }
+            catch (Exception ex)
+            {
+                // The link dropped while nobody was looking (speaker switched
+                // off, out of range) — rebuild it once via the regular connect
+                // path. Pairing is deliberately left alone here: re-pairing is
+                // only done by the throttled write recovery.
+                Log($"Refresh failed: {ex.Message}, reconnecting...", showInUi: false);
+                Dispose();
+                await ConnectAsync();
+                await ReadStateAsync();
+            }
+        }
+        finally
+        {
+            _connectLock.Release();
+        }
+    }
+
+    private async Task ReadStateAsync()
+    {
+        if (_eqChar == null) throw new InvalidOperationException("Not connected");
+
+        var eq = await ReadUncachedAsync(_eqChar);
+        if (eq.Length < 5) throw new Exception($"Unexpected EQ value length: {eq.Length}");
+
+        int? volume = null;
+        if (_volumeChar != null)
+        {
+            var vol = await ReadUncachedAsync(_volumeChar);
+            if (vol.Length >= 1)
+                volume = vol[0];
         }
 
-        return result.Value.ToArray()[0];
+        Log($"Refresh: bass={eq[0]} treble={eq[4]} vol={volume}", showInUi: false);
+        EqChanged?.Invoke(eq[0], eq[4]);
+        if (volume is { } v)
+            VolumeChanged?.Invoke(v);
+    }
+
+    // The parameterless ReadValueAsync serves the Windows value cache, which
+    // goes stale when the knobs are turned on the speaker itself.
+    private static async Task<byte[]> ReadUncachedAsync(GattCharacteristic characteristic)
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var result = await characteristic.ReadValueAsync(BluetoothCacheMode.Uncached).AsTask(cts.Token);
+        if (result.Status != GattCommunicationStatus.Success)
+            throw new Exception($"Read {characteristic.Uuid.ToString()[4..8]} failed: {result.Status} ({result.ProtocolError})");
+        return result.Value.ToArray();
     }
 
     public async Task WriteVolumeAsync(int volume)
@@ -252,21 +309,6 @@ public class BleService : IDisposable
             Log($"WriteVol exception: {ex.Message}");
             throw;
         }
-    }
-
-    public async Task<(int Bass, int Treble)> ReadEqAsync()
-    {
-        if (_eqChar == null) throw new InvalidOperationException("Not connected");
-
-        var result = await _eqChar.ReadValueAsync();
-        if (result.Status != GattCommunicationStatus.Success)
-        {
-            Log($"Read EQ failed: {result.Status}");
-            throw new Exception("Failed to read EQ");
-        }
-
-        var data = result.Value.ToArray();
-        return (data[0], data[4]);
     }
 
     public async Task WriteEqAsync(int bass, int treble)
@@ -311,6 +353,7 @@ public class BleService : IDisposable
         _lastRecovery = DateTime.Now;
 
         Log("Insufficient encryption, re-pairing...");
+        await _connectLock.WaitAsync();
         try
         {
             var pairing = _device?.DeviceInformation.Pairing;
@@ -329,6 +372,10 @@ public class BleService : IDisposable
         {
             Log($"Recovery failed: {ex.Message}");
             return false;
+        }
+        finally
+        {
+            _connectLock.Release();
         }
     }
 

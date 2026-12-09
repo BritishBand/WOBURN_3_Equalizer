@@ -7,6 +7,9 @@ namespace WoburnEQ;
 
 public partial class MainWindow : Window
 {
+    private static readonly Brush ConnectedBrush = new SolidColorBrush(Color.FromRgb(0x44, 0xBB, 0x44));
+    private static readonly Brush DisconnectedBrush = new SolidColorBrush(Color.FromRgb(0xFF, 0x44, 0x44));
+
     private readonly BleService _ble;
     private bool _suppressEvents;
 
@@ -17,41 +20,47 @@ public partial class MainWindow : Window
         _ble.EqChanged += OnEqChanged;
         _ble.VolumeChanged += OnVolumeChanged;
         _ble.StatusUpdated += OnStatusUpdated;
-        Loaded += OnLoaded;
+        _ble.ConnectionChanged += OnConnectionChanged;
+        IsVisibleChanged += OnIsVisibleChanged;
         Closed += OnClosed;
+
+        if (_ble.IsConnected)
+            OnConnectionChanged(true);
 
         BassSlider.PreviewMouseWheel += Slider_MouseWheel;
         TrebleSlider.PreviewMouseWheel += Slider_MouseWheel;
         VolumeSlider.PreviewMouseWheel += Slider_MouseWheel;
     }
 
-    private async void OnLoaded(object sender, RoutedEventArgs e)
+    // Connects if needed and pulls current values; safe to fire and forget.
+    public async Task RefreshAsync()
     {
         try
         {
-            if (!_ble.IsConnected)
-                await _ble.ConnectAsync();
-
-            StatusDot.Fill = new SolidColorBrush(Color.FromRgb(0x44, 0xBB, 0x44));
-            StatusText.Text = "Connected";
-
-            var (bass, treble) = await _ble.ReadEqAsync();
-            _suppressEvents = true;
-            BassSlider.Value = bass;
-            TrebleSlider.Value = treble;
-            BassValue.Text = bass.ToString();
-            TrebleValue.Text = treble.ToString();
-
-            var volume = await _ble.ReadVolumeAsync();
-            VolumeSlider.Value = volume;
-            VolumeValue.Text = volume.ToString();
-            _suppressEvents = false;
+            await _ble.RefreshAsync();
         }
         catch (Exception ex)
         {
-            _ble.Dispose();
             StatusText.Text = ex.Message;
         }
+    }
+
+    private void OnIsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        // Values may have been changed with the speaker's own knobs since the last open.
+        if (e.NewValue is true)
+            _ = RefreshAsync();
+    }
+
+    private void OnConnectionChanged(bool connected)
+    {
+        Dispatcher.Invoke(() =>
+        {
+            StatusDot.Fill = connected ? ConnectedBrush : DisconnectedBrush;
+            // On disconnect keep the text — it usually holds the error that caused it.
+            if (connected)
+                StatusText.Text = "Connected";
+        });
     }
 
     private void OnEqChanged(int bass, int treble)
@@ -143,6 +152,7 @@ public partial class MainWindow : Window
         _ble.EqChanged -= OnEqChanged;
         _ble.VolumeChanged -= OnVolumeChanged;
         _ble.StatusUpdated -= OnStatusUpdated;
+        _ble.ConnectionChanged -= OnConnectionChanged;
     }
 
     private void Window_Deactivated(object sender, EventArgs e)

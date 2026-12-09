@@ -34,12 +34,23 @@ public partial class App : Application
             }
         };
         _trayIcon.TrayLeftMouseUp += TrayIcon_Click;
+
+        // Create the popup hidden and connect right away, so the speaker is
+        // already connected by the time the user first opens it.
+        _popup = CreatePopup();
+        _ = _popup.RefreshAsync();
+    }
+
+    private MainWindow CreatePopup()
+    {
+        var popup = new MainWindow(_ble!);
+        popup.Closed += (_, _) => _popup = null;
+        return popup;
     }
 
     private void TrayIcon_Click(object sender, RoutedEventArgs e)
     {
-        if (_popup == null || !_popup.IsLoaded)
-            _popup = new MainWindow(_ble!);
+        _popup ??= CreatePopup();
 
         if (_popup.IsVisible)
         {

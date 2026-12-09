@@ -4,7 +4,7 @@ A lightweight Windows tray application for controlling **Bass**, **Treble**, and
 
 Marshall does not provide a desktop app for EQ control — only a mobile app (iOS/Android). This project fills that gap by communicating directly with the speaker over BLE GATT, the same protocol the official app uses.
 
-![WoburnEQ screenshot](2026-03-30_18-18-59.png)
+![WoburnEQ screenshot](description.png)
 
 ## Requirements
 
